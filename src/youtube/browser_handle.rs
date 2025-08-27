@@ -99,7 +99,15 @@ async fn try_extract_new_messages(
         };
 
         println!("[{}]: {}", author, message);
-        processed_messages.insert(id);
+        processed_messages.insert(id.clone());
+
+        // Remove the element from DOM to reduce memory footprint
+        if let Err(e) = driver.execute(
+            "arguments[0].remove();",
+            vec![element.to_json().unwrap()]
+        ).await {
+            eprintln!("Failed to remove message element: {:?}", e);
+        }
     }
 
     Ok(())

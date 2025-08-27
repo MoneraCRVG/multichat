@@ -1,9 +1,12 @@
+use std::time::Duration;
 use regex::Regex;
+use reqwest::Client;
 use crate::user_config::UserAccounts;
 
 #[derive(Clone, Debug)]
 pub enum ChatPlatform {
     YouTube,
+    Twitch
 }
 
 #[derive(Clone, Debug)]
@@ -11,33 +14,86 @@ pub struct ChatUrls {
     pub url: String,
     pub platform: ChatPlatform,
 }
+pub fn build_twitch_regex() -> Regex {
+    Regex::new(r#"(?xi)
+        (?:https?://)?
+        (?:www\.)?
+        twitch\.tv/
+        (?:
+            popout/(?P<username1>[^/]+)/chat |
+            (?P<username2>[^/?&]+)(?:/videos)?/?(?:\?.*)?$
+        )
+    "#).unwrap()
+}
+// Extract Twitch usernames and generate chat URLs
+fn extract_twitch_urls(inputs: Vec<String>, twitch_regex: &Regex) -> Vec<ChatUrls> {
+    let mut results = Vec::new();
 
-pub fn extract_chat_urls(user_cfg: UserAccounts) -> Vec<ChatUrls> {
+    for input in inputs {
+        if let Some(username) = extract_twitch_username(&input, twitch_regex) {
+            let chat_url = format!("https://www.twitch.tv/popout/{}/chat?popout=", username);
+            results.push(ChatUrls {
+                url: chat_url,
+                platform: ChatPlatform::Twitch,
+            });
+        }
+    }
+
+    results
+}
+
+// Extract username from various Twitch URL formats
+fn extract_twitch_username(input: &str, regex: &Regex) -> Option<String> {
+    let input = input.trim();
+
+    // Handle @username format
+    if input.starts_with('@') {
+        return Some(input[1..].to_string());
+    }
+
+    // Handle URL formats using regex
+    if let Some(caps) = regex.captures(input) {
+        if let Some(username) = caps.name("username") {
+            return Some(username.as_str().to_string());
+        }
+    }
+
+    // Handle plain username (no URL)
+    if !input.contains('/') && !input.contains(' ') {
+        return Some(input.to_string());
+    }
+
+    None
+}
+
+// Update the extract_chat_urls function to handle Twitch
+pub async fn extract_chat_urls(user_cfg: UserAccounts) -> Vec<ChatUrls> {
     let mut chat_urls: Vec<ChatUrls> = Vec::new();
+
+    let youtube_regex = build_youtube_regex();
+    let twitch_regex = build_twitch_regex(); // Add Twitch regex
 
     if let Some(youtube_cfg) = user_cfg.youtube {
         // Process livestream URLs (if present)
         if let Some(livestreams) = youtube_cfg.livestreams {
-            let livestream_urls = extract_livestream_urls(livestreams);
+            let livestream_urls = extract_livestream_urls(livestreams, &youtube_regex);
             chat_urls.extend(livestream_urls);
         }
 
-        // Process channel identifiers (if present)
-        if let Some(channels) = youtube_cfg.channels {
-            let channel_urls = extract_channel_urls(channels);
-            chat_urls.extend(channel_urls);
-        }
+    }
+
+    if let Some(twitch_users) = user_cfg.twitch {
+        let twitch_urls = extract_twitch_urls(twitch_users, &twitch_regex);
+        chat_urls.extend(twitch_urls);
     }
 
     chat_urls
 }
-
-fn extract_livestream_urls(inputs: Vec<String>) -> Vec<ChatUrls> {
+fn extract_livestream_urls(inputs: Vec<String>, youtube_regex: &Regex) -> Vec<ChatUrls> {
     let mut results = Vec::new();
-    let youtube_regex = build_youtube_regex();
 
     for input in inputs {
-        if let Some(video_id) = extract_video_id(&input, &youtube_regex) {
+        if let Some(video_id) = extract_video_id(&input, youtube_regex) {
             let chat_url = format!("https://www.youtube.com/live_chat?is_popout=1&v={}", video_id);
             results.push(ChatUrls {
                 url: chat_url,
@@ -48,22 +104,6 @@ fn extract_livestream_urls(inputs: Vec<String>) -> Vec<ChatUrls> {
 
     results
 }
-
-fn extract_channel_urls(inputs: Vec<String>) -> Vec<ChatUrls> {
-    let mut results = Vec::new();
-
-    for input in inputs {
-        if let Some(channel_url) = normalize_channel_identifier(&input) {
-            results.push(ChatUrls {
-                url: channel_url,
-                platform: ChatPlatform::YouTube,
-            });
-        }
-    }
-
-    results
-}
-
 pub fn build_youtube_regex() -> Regex {
     // Comprehensive regex for various YouTube URL formats
     Regex::new(r#"(?xi)
@@ -84,7 +124,6 @@ pub fn build_youtube_regex() -> Regex {
         )
     "#).unwrap()
 }
-
 pub fn extract_video_id(input: &str, regex: &Regex) -> Option<String> {
     if let Some(caps) = regex.captures(input) {
         // Check all named capture groups
@@ -108,40 +147,109 @@ pub fn extract_video_id(input: &str, regex: &Regex) -> Option<String> {
     None
 }
 
+
 pub fn normalize_channel_identifier(input: &str) -> Option<String> {
-    // Regex patterns for different YouTube channel URL formats
-    let channel_regex = Regex::new(r#"(?i)(?:https?://)?(?:www\.)?youtube\.com/(?:(c|channel|user|@)(?:/|%2F)([^/&?]+))"#).unwrap();
-    let handle_regex = Regex::new(r#"^@([a-zA-Z0-9_-]+)$"#).unwrap();
+    let input = input.trim();
+    dbg!(&input);
+
+    if input.is_empty() {
+        eprintln!("Input is empty");
+        return None;
+    }
+
+    // Enhanced regex to capture all supported YouTube channel URL formats
+    let channel_regex = Regex::new(r#"(?xi)
+        (?:https?://)?            # Optional http/https
+        (?:www\.)?                # Optional www
+        youtube\.com/             # Domain
+        (?:                       # Group for channel type and identifier
+            (channel|user|c|@)   # Channel type prefix
+            /                    # Separator slash
+            ([^/?\s&]+)          # Channel identifier (path segment)
+        |
+            @([^/?\s&]+)         # Handle format without preceding slash
+        )
+    "#).unwrap();
+
+    // Regex for standalone handles (e.g., "@handle")
+    let handle_regex = Regex::new(r#"^@([a-zA-Z0-9_-]{1,30})$"#).unwrap();
+
+    // Regex for channel IDs (e.g., "UC0xlhf88HhYX1kQ1aJSoF_g")
     let channel_id_regex = Regex::new(r#"^UC[\w-]{22}$"#).unwrap();
 
-    // Try to match channel URLs first
+    // Try to match against URL patterns
     if let Some(caps) = channel_regex.captures(input) {
-        let channel_type = caps.get(1).unwrap().as_str().to_lowercase();
-        let identifier = caps.get(2).unwrap().as_str();
+        dbg!(&caps);
 
-        return match channel_type.as_str() {
-            "channel" => Some(format!("https://www.youtube.com/channel/{}", identifier)),
-            "user" => Some(format!("https://www.youtube.com/user/{}", identifier)),
-            "c" | "@" => Some(format!("https://www.youtube.com/@{}", identifier)),
-            _ => None,
-        };
+        if let Some(identifier) = caps.get(2).or_else(|| caps.get(3)) {
+            let identifier = identifier.as_str();
+            dbg!(&identifier);
+
+            let channel_type = caps.get(1).map(|m| m.as_str().to_lowercase());
+            dbg!(&channel_type);
+
+            return match channel_type.as_deref() {
+                Some("channel") => {
+                    let result = format!("https://www.youtube.com/channel/{}/live", identifier);
+                    dbg!(&result);
+                    Some(result)
+                },
+                Some("user") => {
+                    let result = format!("https://www.youtube.com/user/{}/live", identifier);
+                    dbg!(&result);
+                    Some(result)
+                },
+                Some("c") | Some("@") => {
+                    let result = format!("https://www.youtube.com/@{}/live", identifier);
+                    dbg!(&result);
+                    Some(result)
+                },
+                _ if caps.get(3).is_some() => {
+                    let result = format!("https://www.youtube.com/@{}/live", identifier);
+                    dbg!(&result);
+                    Some(result)
+                },
+                _ => {
+                    eprintln!("Unknown channel type pattern");
+                    None
+                },
+            };
+        }
+    } else {
+        dbg!("No URL pattern match");
     }
 
-    // Check if it's a bare handle (starts with @)
+    // Check for standalone handles
     if let Some(caps) = handle_regex.captures(input) {
-        let handle = caps.get(1).unwrap().as_str();
-        return Some(format!("https://www.youtube.com/@{}", handle));
+        dbg!(&caps);
+        let result = format!("https://www.youtube.com/@{}", &caps[1]);
+        dbg!(&result);
+        return Some(result);
+    } else {
+        dbg!("No standalone handle match");
     }
 
-    // Check if it's a channel ID (starts with UC and has specific format)
+    // Check for standalone channel IDs
     if channel_id_regex.is_match(input) {
-        return Some(format!("https://www.youtube.com/channel/{}", input));
+        dbg!("Channel ID match");
+        let result = format!("https://www.youtube.com/channel/{}", input);
+        dbg!(&result);
+        return Some(result);
+    } else {
+        dbg!("No channel ID match");
     }
 
-    // If it's just a string without special characters, assume it's a handle
-    if !input.contains('/') && !input.contains('?') && !input.contains('&') && !input.contains('=') {
-        return Some(format!("https://www.youtube.com/@{}", input));
+    // Fallback: Treat as handle if no special characters are present
+    let fallback_regex = Regex::new(r#"^[a-zA-Z0-9_-]{1,30}$"#).unwrap();
+    if fallback_regex.is_match(input) {
+        dbg!("Fallback handle match");
+        let result = format!("https://www.youtube.com/@{}", input);
+        dbg!(&result);
+        return Some(result);
+    } else {
+        dbg!("No fallback match");
     }
 
+    eprintln!("No patterns matched for input: {}", input);
     None
 }

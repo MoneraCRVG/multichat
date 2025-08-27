@@ -6,13 +6,12 @@ mod youtube;
 pub mod parser;
 mod geckodriver;
 mod browser_manager;
+mod twitch;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _geckodriver_handle = geckodriver::start_geckodriver().await?;
     let user_cfg = user_config::read_user_config()?;
-
-    let chat_urls = parser::extract_chat_urls(user_cfg);
+    let chat_urls = parser::extract_chat_urls(user_cfg).await;
 
     if chat_urls.is_empty() {
         println!("No chat URLs found in config.yml.");

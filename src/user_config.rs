@@ -5,7 +5,8 @@ use crate::youtube::YouTube;
 
 #[derive(Deserialize)]
 pub struct UserAccounts {
-    pub youtube: Option<YouTube>
+    pub youtube: Option<YouTube>,
+    pub twitch: Option<Vec<String>>
 }
 
 pub fn read_user_config() -> Result<UserAccounts, Box<dyn std::error::Error>> {

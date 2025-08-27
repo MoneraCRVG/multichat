@@ -6,41 +6,46 @@ use std::process::{Command, Child, Stdio};
 use tempfile::TempDir;
 use flate2::read::GzDecoder;
 use tar::Archive;
+use tokio::net::TcpListener;
 
 /// Manages the geckodriver subprocess and its temporary directory.
-///
-/// When this struct is dropped, it will automatically kill the geckodriver
-/// process and delete the temporary directory, ensuring proper cleanup.
 pub struct GeckodriverHandle {
     child: Child,
+    port: u16,
     // The temp_dir must be kept for the lifetime of the handle to prevent
     // its premature deletion.
     _temp_dir: TempDir,
 }
 
+impl GeckodriverHandle {
+    /// Returns the port that geckodriver is running on
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
 impl Drop for GeckodriverHandle {
     /// Kills the geckodriver process upon dropping the handle.
     fn drop(&mut self) {
-        println!("Shutting down geckodriver...");
+        println!("Shutting down geckodriver on port {}...", self.port);
         if let Err(e) = self.child.kill() {
             eprintln!("Failed to kill geckodriver process: {}", e);
         }
         if let Err(e) = self.child.wait() {
             eprintln!("Failed to wait for geckodriver process to exit: {}", e);
         }
-        println!("Geckodriver shut down successfully.");
+        println!("Geckodriver on port {} shut down successfully.", self.port);
     }
 }
 
-/// Downloads, extracts, and starts the geckodriver binary.
+/// Downloads and extracts the geckodriver binary.
 ///
 /// # Returns
 ///
-/// A `Result` containing a `GeckodriverHandle` on success. The handle ensures
-/// that when it goes out of scope, the geckodriver process is terminated and
-/// all temporary files are cleaned up.
-pub async fn start_geckodriver() -> Result<GeckodriverHandle> {
-    println!("Starting geckodriver setup...");
+/// A `Result` containing the path to the geckodriver binary and the temporary directory
+/// that must be kept alive for the binary to remain accessible.
+pub async fn download_geckodriver() -> Result<(PathBuf, TempDir)> {
+    println!("Downloading geckodriver...");
 
     // 1. Create a temporary directory to store the download and binary.
     let temp_dir = tempfile::tempdir().context("Failed to create temporary directory")?;
@@ -82,11 +87,24 @@ pub async fn start_geckodriver() -> Result<GeckodriverHandle> {
             .context("Failed to set executable permissions")?;
     }
 
-    // 7. Start the geckodriver process on port 4444.
-    println!("Launching geckodriver on port 4444...");
-    let child = Command::new(&geckodriver_path)
+    Ok((geckodriver_path, temp_dir))
+}
+
+/// Starts a geckodriver instance on an available port.
+///
+/// # Returns
+///
+/// A `Result` containing a `GeckodriverHandle` on success.
+pub async fn start_geckodriver_instance(geckodriver_path: &PathBuf) -> Result<GeckodriverHandle> {
+    // Find an available port
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+
+    println!("Launching geckodriver on port {}...", port);
+    let child = Command::new(geckodriver_path)
         .arg("--port")
-        .arg("4444")
+        .arg(port.to_string())
         // Redirect stdout and stderr to null to prevent browser logs
         // from cluttering the application's output.
         .stdout(Stdio::null())
@@ -94,10 +112,15 @@ pub async fn start_geckodriver() -> Result<GeckodriverHandle> {
         .spawn()
         .context("Failed to spawn geckodriver process")?;
 
-    println!("Geckodriver launched successfully (PID: {}).", child.id());
+    println!("Geckodriver launched successfully on port {} (PID: {}).", port, child.id());
+
+    // Create a new temp dir that will be kept for the lifetime of this handle
+    // We need to create a new one since the original is owned by the caller
+    let temp_dir = tempfile::tempdir().context("Failed to create temporary directory")?;
 
     Ok(GeckodriverHandle {
         child,
+        port,
         _temp_dir: temp_dir,
     })
 }
